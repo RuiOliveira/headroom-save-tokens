@@ -1826,10 +1826,17 @@ class AnthropicHandlerMixin:
                     provider="anthropic",
                 )
 
+                injector_has_ccr_tool_use_history = getattr(
+                    injector,
+                    "has_anthropic_ccr_tool_use_history",
+                    False,
+                )
+
                 should_inject, is_marker_override = should_inject_ccr_tool(
                     configured_inject_tool=configured_inject_tool,
                     frozen_message_count=frozen_message_count,
                     has_compressed_content=has_new_compressed_content,
+                    has_ccr_tool_use_history=injector_has_ccr_tool_use_history,
                 )
                 if should_inject:
                     if is_marker_override:
@@ -1847,6 +1854,7 @@ class AnthropicHandlerMixin:
                         request_id=request_id,
                         existing_tools=tools,
                         has_compressed_content_this_turn=has_new_compressed_content,
+                        has_ccr_tool_use_history=injector_has_ccr_tool_use_history,
                     )
                     if ccr_tool_injected:
                         logger.debug(
@@ -2458,6 +2466,42 @@ class AnthropicHandlerMixin:
                                 f"[{request_id}] OutputShaper(L{_level}/{_src}): "
                                 f"{shape_result.labels}"
                             )
+
+            # Re-scan the exact outbound messages after every message mutator.
+            # A late-added CCR tool_use requires its declaration even when the
+            # frozen-prefix policy deferred the earlier injection.
+            final_injector = CCRToolInjector(
+                provider="anthropic",
+                inject_tool=False,
+                inject_system_instructions=False,
+            )
+            final_injector.scan_for_markers(body.get("messages", []))
+            final_has_ccr_tool_use_history = getattr(
+                final_injector,
+                "has_anthropic_ccr_tool_use_history",
+                False,
+            )
+            if (
+                self.config.ccr_inject_tool
+                and not _bypass
+                and final_has_ccr_tool_use_history
+                and not self._has_headroom_retrieve_tool(body.get("tools"))
+            ):
+                from headroom.proxy.helpers import apply_session_sticky_ccr_tool
+
+                tools, ccr_tool_injected = apply_session_sticky_ccr_tool(
+                    provider="anthropic",
+                    session_id=session_id,
+                    request_id=request_id,
+                    existing_tools=body.get("tools"),
+                    has_compressed_content_this_turn=False,
+                    has_ccr_tool_use_history=True,
+                )
+                if ccr_tool_injected:
+                    body["tools"] = tools
+                    logger.info(
+                        f"[{request_id}] CCR: redeclared retrieval tool for final outbound history"
+                    )
 
             # Unit 2: mark end of pre-upstream phase. Everything after this
             # point is upstream I/O or post-response bookkeeping.
